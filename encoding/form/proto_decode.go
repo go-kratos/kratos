@@ -27,11 +27,21 @@ var errInvalidFormatMapKey = errors.New("invalid formatting for map key")
 // DecodeValues decode url value into proto message.
 func DecodeValues(msg proto.Message, values url.Values) error {
 	for key, values := range values {
-		if err := populateFieldValues(msg.ProtoReflect(), strings.Split(key, "."), values); err != nil {
+		if err := populateFieldValues(msg.ProtoReflect(), splitFieldPath(key), values); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func splitFieldPath(key string) []string {
+	i := strings.IndexByte(key, '[')
+	if i < 0 {
+		return strings.Split(key, fieldSeparator)
+	}
+	path := strings.Split(key[:i], fieldSeparator)
+	path[len(path)-1] += key[i:]
+	return path
 }
 
 func populateFieldValues(v protoreflect.Message, fieldPath []string, values []string) error {
