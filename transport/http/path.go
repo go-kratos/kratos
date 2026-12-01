@@ -181,7 +181,7 @@ func omitQueryParams(values map[string][]string, fields []string, msg any) {
 		delete(values, field)
 		prefix := field + "."
 		for key := range values {
-			if strings.HasPrefix(key, prefix) {
+			if strings.HasPrefix(key, prefix) || strings.HasPrefix(key, field+"[") {
 				delete(values, key)
 			}
 		}
