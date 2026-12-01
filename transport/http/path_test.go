@@ -109,6 +109,12 @@ func TestBuildPathFieldNames(t *testing.T) {
 			want:    "/items?numberOne=kratos",
 		},
 		{
+			name: "omit map field", template: "/items",
+			request: &complex.Complex{NoOne: "kratos", Map: map[string]string{"k": "v"}},
+			opts:    []BuildPathOption{WithOmitFields("map")},
+			want:    "/items?numberOne=kratos",
+		},
+		{
 			name: "struct", template: "/items/{resource_id}",
 			request: &struct {
 				ResourceID string `json:"resource_id"`
