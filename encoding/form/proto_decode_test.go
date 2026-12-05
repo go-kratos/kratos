@@ -346,3 +346,29 @@ func BenchmarkParseURLQueryMapKey(b *testing.B) {
 		})
 	}
 }
+
+func TestBytesFieldRoundTrip(t *testing.T) {
+	// 0xfb 0xff encodes to "+/8=" in standard base64 and to "-_8=" in the
+	// URL-safe alphabet that EncodeValues uses for bytes fields.
+	in := &complex.Complex{Byte: []byte{0xfb, 0xff}}
+	query, err := EncodeValues(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &complex.Complex{}
+	if err = DecodeValues(out, query); err != nil {
+		t.Fatalf("decode %q: %v", query.Encode(), err)
+	}
+	if !reflect.DeepEqual(in.Byte, out.Byte) {
+		t.Errorf("want %v, got %v", in.Byte, out.Byte)
+	}
+
+	// Standard base64 is still accepted.
+	out = &complex.Complex{}
+	if err = DecodeValues(out, url.Values{"byte": {"+/8="}}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(in.Byte, out.Byte) {
+		t.Errorf("want %v, got %v", in.Byte, out.Byte)
+	}
+}
