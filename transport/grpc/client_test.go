@@ -8,9 +8,12 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	grpcmd "google.golang.org/grpc/metadata"
 
+	"github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-kratos/kratos/v3/registry"
+	"github.com/go-kratos/kratos/v3/transport"
 )
 
 func TestWithEndpoint(t *testing.T) {
@@ -164,4 +167,113 @@ func TestNewClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+}
+
+type mockClientStream struct {
+	grpc.ClientStream
+	ctx context.Context
+}
+
+func (m *mockClientStream) Context() context.Context {
+	return m.ctx
+}
+
+func (m *mockClientStream) SendMsg(any) error { return nil }
+
+func (m *mockClientStream) RecvMsg(any) error { return nil }
+
+type clientStreamCtxKey struct{}
+
+func TestStreamClientInterceptorOnceAndContext(t *testing.T) {
+	var calls int
+	mw := func(next middleware.Handler) middleware.Handler {
+		return func(ctx context.Context, req any) (any, error) {
+			calls++
+			if tr, ok := transport.FromClientContext(ctx); ok {
+				tr.RequestHeader().Set("authorization", "Bearer x")
+			}
+			return next(context.WithValue(ctx, clientStreamCtxKey{}, "user-from-middleware"), req)
+		}
+	}
+	var sawHeader string
+	streamer := func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+		md, _ := grpcmd.FromOutgoingContext(ctx)
+		if vals := md.Get("authorization"); len(vals) > 0 {
+			sawHeader = vals[0]
+		}
+		return &mockClientStream{ctx: ctx}, nil
+	}
+	cs, err := streamClientInterceptor([]middleware.Middleware{mw}, nil)(
+		context.Background(), &grpc.StreamDesc{}, &grpc.ClientConn{}, "/repro.Stream/Watch", streamer,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cs.SendMsg(struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = cs.RecvMsg(struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Errorf("expect middleware once, got %d", calls)
+	}
+	got, _ := cs.Context().Value(clientStreamCtxKey{}).(string)
+	if got != "user-from-middleware" {
+		t.Errorf("expect user-from-middleware, got %q", got)
+	}
+	if sawHeader != "Bearer x" {
+		t.Errorf("expect authorization header, got %q", sawHeader)
+	}
+}
+
+func TestStreamClientInterceptorRejectsBeforeOpen(t *testing.T) {
+	mw := func(middleware.Handler) middleware.Handler {
+		return func(context.Context, any) (any, error) {
+			return nil, errors.Unauthorized("UNAUTHORIZED", "rejected")
+		}
+	}
+	opened := false
+	streamer := func(context.Context, *grpc.StreamDesc, *grpc.ClientConn, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+		opened = true
+		return &mockClientStream{}, nil
+	}
+	_, err := streamClientInterceptor([]middleware.Middleware{mw}, nil)(
+		context.Background(), &grpc.StreamDesc{}, &grpc.ClientConn{}, "/repro.Stream/Watch", streamer,
+	)
+	if err == nil {
+		t.Fatal("expect middleware error")
+	}
+	if opened {
+		t.Fatal("stream opened after middleware rejected it")
+	}
+}
+
+func TestStreamClientKeepsRepeatedHeaderValues(t *testing.T) {
+	mw := func(next middleware.Handler) middleware.Handler {
+		return func(ctx context.Context, req any) (any, error) {
+			tr, ok := transport.FromClientContext(ctx)
+			if !ok {
+				t.Fatal("missing client transport")
+			}
+			tr.RequestHeader().Add("x-id", "one")
+			tr.RequestHeader().Add("x-id", "two")
+			return next(ctx, req)
+		}
+	}
+	var got []string
+	streamer := func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+		md, _ := grpcmd.FromOutgoingContext(ctx)
+		got = append([]string(nil), md.Get("x-id")...)
+		return &mockClientStream{ctx: ctx}, nil
+	}
+	_, err := streamClientInterceptor([]middleware.Middleware{mw}, nil)(
+		context.Background(), &grpc.StreamDesc{}, &grpc.ClientConn{}, "/repro.Stream/Watch", streamer,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
+		t.Fatalf("x-id = %v, want [one two]", got)
+	}
 }
