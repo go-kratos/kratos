@@ -248,3 +248,32 @@ func TestStreamClientInterceptorRejectsBeforeOpen(t *testing.T) {
 		t.Fatal("stream opened after middleware rejected it")
 	}
 }
+
+func TestStreamClientKeepsRepeatedHeaderValues(t *testing.T) {
+	mw := func(next middleware.Handler) middleware.Handler {
+		return func(ctx context.Context, req any) (any, error) {
+			tr, ok := transport.FromClientContext(ctx)
+			if !ok {
+				t.Fatal("missing client transport")
+			}
+			tr.RequestHeader().Add("x-id", "one")
+			tr.RequestHeader().Add("x-id", "two")
+			return next(ctx, req)
+		}
+	}
+	var got []string
+	streamer := func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+		md, _ := grpcmd.FromOutgoingContext(ctx)
+		got = append([]string(nil), md.Get("x-id")...)
+		return &mockClientStream{ctx: ctx}, nil
+	}
+	_, err := streamClientInterceptor([]middleware.Middleware{mw}, nil)(
+		context.Background(), &grpc.StreamDesc{}, &grpc.ClientConn{}, "/repro.Stream/Watch", streamer,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
+		t.Fatalf("x-id = %v, want [one two]", got)
+	}
+}

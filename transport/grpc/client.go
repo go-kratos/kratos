@@ -262,7 +262,9 @@ func streamClientInterceptor(ms []middleware.Middleware, filters []selector.Node
 				keys := header.Keys()
 				keyvals := make([]string, 0, len(keys))
 				for _, k := range keys {
-					keyvals = append(keyvals, k, header.Get(k))
+					for _, v := range header.Values(k) {
+						keyvals = append(keyvals, k, v)
+					}
 				}
 				callCtx = grpcmd.AppendToOutgoingContext(callCtx, keyvals...)
 			}
