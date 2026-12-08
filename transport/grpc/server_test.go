@@ -484,6 +484,22 @@ func TestServer_healthBypassesMiddleware(t *testing.T) {
 	}
 }
 
+func TestGetStreamFromHandler(t *testing.T) {
+	srv := NewServer()
+	original := &mockServerStream{ctx: context.Background()}
+	err := srv.streamServerInterceptor()(nil, original,
+		&grpc.StreamServerInfo{FullMethod: "/test.Service/Stream"},
+		func(_ any, ss grpc.ServerStream) error {
+			if got := GetStream(ss.Context()); got != original {
+				t.Fatalf("GetStream() = %v, want %v", got, original)
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListener(t *testing.T) {
 	lis, err := net.Listen("tcp", ":0")
 	if err != nil {

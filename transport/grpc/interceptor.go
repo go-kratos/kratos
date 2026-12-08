@@ -93,10 +93,9 @@ func (s *Server) streamServerInterceptor() grpc.StreamServerInterceptor {
 			tr.endpoint = s.endpoint.String()
 		}
 		ctx = transport.NewServerContext(ctx, tr)
-		ctx = context.WithValue(ctx, stream{
-			ServerStream:     ss,
-			streamMiddleware: s.streamMiddleware,
-		}, ss)
+		// GetStream looks up stream{}. A key that carries the live stream
+		// does not compare equal to that empty value.
+		ctx = context.WithValue(ctx, stream{}, ss)
 
 		// Run the chain once, as unaryServerInterceptor does, and let the handler
 		// read the derived context from stream.Context(). The built chain used to
