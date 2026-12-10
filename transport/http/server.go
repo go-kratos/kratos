@@ -268,13 +268,14 @@ func (s *Server) filter() mux.MiddlewareFunc {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			var (
-				ctx    context.Context
-				cancel context.CancelFunc
+				connCtx = req.Context()
+				ctx     context.Context
+				cancel  context.CancelFunc
 			)
 			if s.timeout > 0 {
-				ctx, cancel = context.WithTimeout(req.Context(), s.timeout)
+				ctx, cancel = context.WithTimeout(connCtx, s.timeout)
 			} else {
-				ctx, cancel = context.WithCancel(req.Context())
+				ctx, cancel = context.WithCancel(connCtx)
 			}
 			defer cancel()
 
@@ -291,6 +292,7 @@ func (s *Server) filter() mux.MiddlewareFunc {
 				replyHeader:  headerCarrier(w.Header()),
 				request:      req,
 				response:     w,
+				connCtx:      connCtx,
 			}
 			if s.endpoint != nil {
 				tr.endpoint = s.endpoint.String()

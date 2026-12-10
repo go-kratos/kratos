@@ -659,6 +659,110 @@ func TestServerStreamDetachesServerTimeout(t *testing.T) {
 	}
 }
 
+type nonHTTPTestTransporter struct{}
+
+func (nonHTTPTestTransporter) Kind() transportpkg.Kind            { return transportpkg.KindGRPC }
+func (nonHTTPTestTransporter) Endpoint() string                   { return "" }
+func (nonHTTPTestTransporter) Operation() string                  { return "" }
+func (nonHTTPTestTransporter) RequestHeader() transportpkg.Header { return nil }
+func (nonHTTPTestTransporter) ReplyHeader() transportpkg.Header   { return nil }
+
+func TestServerSentEventStreamCancelsOnClientDisconnect(t *testing.T) {
+	const (
+		serverTimeout = 30 * time.Millisecond
+		holdDuration  = 80 * time.Millisecond
+	)
+	entered := make(chan struct{})
+	canceled := make(chan error, 1)
+
+	srv := NewServer(
+		Timeout(serverTimeout),
+		Middleware(func(next middleware.Handler) middleware.Handler {
+			return func(ctx context.Context, req any) (any, error) {
+				return next(context.WithValue(ctx, streamCtxKey{}, "trace-456"), req)
+			}
+		}),
+	)
+	srv.Route("/").GET("/events", func(ctx Context) error {
+		stream := NewServerSentEventServerStream(ctx)
+		h := ctx.Middleware(func(mctx context.Context, _ any) (any, error) {
+			stream.SetContext(mctx)
+			sctx := stream.Context()
+			if got := sctx.Value(streamCtxKey{}); got != "trace-456" {
+				canceled <- fmt.Errorf("expected middleware value, got %v", got)
+				return nil, nil
+			}
+			if _, hasDeadline := sctx.Deadline(); hasDeadline {
+				canceled <- errors.New("expected no per-request deadline on stream context")
+				return nil, nil
+			}
+			close(entered)
+			<-sctx.Done()
+			canceled <- sctx.Err()
+			return nil, nil
+		})
+		_, err := h(ctx, nil)
+		return stream.Close(err)
+	})
+	srv.Route("/").GET("/ws-bad", func(ctx Context) error {
+		_, err := NewWebSocketServerStream(ctx)
+		return err
+	})
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Exercise WebSocket upgrade failure cleanup and non-HTTP SetContext fallback.
+	badRes, err := ts.Client().Get(ts.URL + "/ws-bad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badRes.Body.Close()
+
+	rawStream := &serverStream{mode: streamModeSSE}
+	rawStream.SetContext(transportpkg.NewServerContext(context.Background(), nonHTTPTestTransporter{}))
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		res, doErr := ts.Client().Do(req)
+		if doErr != nil {
+			return
+		}
+		defer res.Body.Close()
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SSE handler")
+	}
+
+	select {
+	case prematureErr := <-canceled:
+		t.Fatalf("stream context canceled before client disconnect: %v", prematureErr)
+	case <-time.After(holdDuration):
+	}
+
+	cancelReq()
+	<-reqDone
+
+	select {
+	case streamErr := <-canceled:
+		if !errors.Is(streamErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled on client disconnect, got %v", streamErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for stream context cancellation")
+	}
+}
+
 type closeCountingBody struct {
 	closed int
 }
