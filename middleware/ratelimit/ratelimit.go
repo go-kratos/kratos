@@ -51,9 +51,12 @@ func Server(opts ...Option) middleware.Middleware {
 				return nil, ErrLimitExceed
 			}
 			// allowed
-			reply, err = handler(ctx, req)
-			done(DoneInfo{Err: err})
-			return
+			// call done even if the handler panics, so the request is not
+			// counted as in flight forever.
+			defer func() {
+				done(DoneInfo{Err: err})
+			}()
+			return handler(ctx, req)
 		}
 	}
 }
