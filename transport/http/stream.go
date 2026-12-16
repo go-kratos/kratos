@@ -183,24 +183,32 @@ func (s *serverStream) SetWriteDeadline(t time.Time) error {
 }
 
 func (s *serverStream) SetHeader(md metadata.MD) error {
-	s.header = metadata.Join(s.header, md)
-	if s.mode == streamModeSSE && !s.started {
-		copyMetadataToHeader(s.res.Header(), md)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if !s.started {
+		s.header = metadata.Join(s.header, md)
 	}
 	return nil
 }
 
 func (s *serverStream) SendHeader(md metadata.MD) error {
-	if err := s.SetHeader(md); err != nil {
-		return err
-	}
-	if s.mode == streamModeSSE {
-		s.startSSE()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if !s.started {
+		s.header = metadata.Join(s.header, md)
+		if s.mode == streamModeSSE {
+			s.startSSE()
+			if flusher, ok := s.res.(stdhttp.Flusher); ok {
+				flusher.Flush()
+			}
+		}
 	}
 	return nil
 }
 
 func (s *serverStream) SetTrailer(md metadata.MD) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.trailer = metadata.Join(s.trailer, md)
 }
 
@@ -280,10 +288,16 @@ func (s *serverStream) RecvMsg(m any) error {
 func (s *serverStream) Close(err error) error {
 	switch s.mode {
 	case streamModeSSE:
+		s.writeMu.Lock()
+		started := s.started
+		if !started && len(s.header) > 0 {
+			copyMetadataToHeader(s.res.Header(), s.header)
+		}
+		s.writeMu.Unlock()
 		if err == nil {
 			return nil
 		}
-		if !s.started {
+		if !started {
 			return err
 		}
 		_ = s.sendSSE("error", kerrors.FromError(err))
@@ -310,11 +324,11 @@ func (s *serverStream) startSSE() {
 		return
 	}
 	h := s.res.Header()
+	copyMetadataToHeader(h, s.header)
 	h.Set("Content-Type", sseContentType)
 	h.Set("Cache-Control", "no-cache")
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
-	copyMetadataToHeader(h, s.header)
 	s.res.WriteHeader(stdhttp.StatusOK)
 	s.started = true
 }
