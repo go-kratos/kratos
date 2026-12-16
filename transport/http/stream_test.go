@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/metadata"
+
 	"github.com/go-kratos/kratos/v3/encoding"
+	kerrors "github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-kratos/kratos/v3/internal/testdata/binding"
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-kratos/kratos/v3/selector"
@@ -656,6 +659,102 @@ func TestServerStreamDetachesServerTimeout(t *testing.T) {
 	}
 	if err := stream.Context().Err(); err != nil {
 		t.Fatalf("expected stream context to stay alive after SetContext, got %v", err)
+	}
+}
+
+func TestServerSentEventStreamSendHeaderFlushesImmediately(t *testing.T) {
+	const clientTimeout = 200 * time.Millisecond
+	releaseEvent := make(chan struct{})
+
+	srv := NewServer()
+	srv.Route("/").GET("/events", func(ctx Context) error {
+		stream := NewServerSentEventServerStream(ctx)
+		if setErr := stream.SetHeader(metadata.Pairs("X-Stream-Meta", "alpha")); setErr != nil {
+			return stream.Close(setErr)
+		}
+		if sendHdrErr := stream.SendHeader(metadata.Pairs(
+			"X-Stream-Id", "req-1",
+			"Content-Type", "application/json",
+		)); sendHdrErr != nil {
+			return stream.Close(sendHdrErr)
+		}
+		// Post-start SetHeader and SendHeader calls remain safe no-ops.
+		if lateSetErr := stream.SetHeader(metadata.Pairs("X-Late-Header", "ignored")); lateSetErr != nil {
+			return stream.Close(lateSetErr)
+		}
+		if lateSendErr := stream.SendHeader(metadata.Pairs("X-Late-Header", "ignored")); lateSendErr != nil {
+			return stream.Close(lateSendErr)
+		}
+		stream.SetTrailer(metadata.Pairs("X-Stream-Trailer", "done"))
+
+		<-releaseEvent
+		if sendErr := stream.Send(&binding.HelloRequest{Name: "after-header"}); sendErr != nil {
+			return stream.Close(sendErr)
+		}
+		return stream.Close(nil)
+	})
+	srv.Route("/").GET("/events-err", func(ctx Context) error {
+		stream := NewServerSentEventServerStream(ctx)
+		if setErr := stream.SetHeader(metadata.Pairs("X-Error-Meta", "before-start")); setErr != nil {
+			return setErr
+		}
+		return stream.Close(kerrors.BadRequest("BAD_STREAM", "invalid stream request"))
+	})
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	errRes, err := ts.Client().Get(ts.URL + "/events-err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = errRes.Body.Close()
+	if errRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected status 400, got %d", errRes.StatusCode)
+	}
+	if got := strings.Join(errRes.Header.Values("X-Error-Meta"), ","); got != "before-start" {
+		t.Fatalf("expected X-Error-Meta=before-start, got %q", got)
+	}
+
+	client, err := NewClient(context.Background(), WithEndpoint(ts.URL), WithTimeout(clientTimeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// ServerSentEvent must return immediately once SendHeader flushes response headers,
+	// even while the server handler is still blocked before its first Send.
+	sseStream, err := client.ServerSentEvent(context.Background(), http.MethodGet, "/events", nil, Accept(sseContentType))
+	if err != nil {
+		t.Fatalf("expected ServerSentEvent to return after SendHeader flush, got %v", err)
+	}
+	defer func() { _ = sseStream.CloseSend() }()
+
+	hdr, err := sseStream.Header()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(hdr.Get("x-stream-meta"), ","); got != "alpha" {
+		t.Fatalf("expected single x-stream-meta=alpha, got %q", got)
+	}
+	if got := strings.Join(hdr.Get("x-stream-id"), ","); got != "req-1" {
+		t.Fatalf("expected single x-stream-id=req-1, got %q", got)
+	}
+	if got := strings.Join(hdr.Get("content-type"), ","); got != sseContentType {
+		t.Fatalf("expected content-type=%q, got %q", sseContentType, got)
+	}
+	if got := hdr.Get("x-late-header"); len(got) != 0 {
+		t.Fatalf("expected post-start header to be ignored, got %v", got)
+	}
+
+	close(releaseEvent)
+
+	var out binding.HelloRequest
+	if recvErr := sseStream.Recv(&out); recvErr != nil {
+		t.Fatal(recvErr)
+	}
+	if out.GetName() != "after-header" {
+		t.Fatalf("expected payload after-header, got %q", out.GetName())
 	}
 }
 
