@@ -36,6 +36,7 @@ type Transport struct {
 	response     http.ResponseWriter
 	pathTemplate string
 	connCtx      context.Context
+	stopCtx      context.Context
 }
 
 // Kind returns the transport kind.

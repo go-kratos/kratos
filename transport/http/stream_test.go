@@ -763,6 +763,189 @@ func TestServerSentEventStreamCancelsOnClientDisconnect(t *testing.T) {
 	}
 }
 
+func TestServerStreamCancelsOnServerShutdown(t *testing.T) {
+	const (
+		serverTimeout = 2 * time.Second
+		drainWait     = 30 * time.Millisecond
+		waitTimeout   = time.Second
+	)
+	sseCanceled := make(chan error, 1)
+	wsEntered := make(chan struct{})
+	wsCanceled := make(chan error, 1)
+	unaryEntered := make(chan struct{})
+	releaseUnary := make(chan struct{})
+	unaryCtxErr := make(chan error, 1)
+
+	srv := NewServer(
+		Address("127.0.0.1:0"),
+		Timeout(serverTimeout),
+	)
+	srv.Route("/").GET("/sse", func(ctx Context) error {
+		stream := NewServerSentEventServerStream(ctx)
+		h := ctx.Middleware(func(mctx context.Context, _ any) (any, error) {
+			stream.SetContext(mctx)
+			if sendErr := stream.Send(&binding.HelloRequest{Name: "ready"}); sendErr != nil {
+				return nil, sendErr
+			}
+			<-stream.Context().Done()
+			sseCanceled <- stream.Context().Err()
+			return nil, nil
+		})
+		_, callErr := h(ctx, nil)
+		return stream.Close(callErr)
+	})
+	srv.Route("/").GET("/ws", func(ctx Context) error {
+		stream, upgErr := NewWebSocketServerStream(ctx)
+		if upgErr != nil {
+			return upgErr
+		}
+		h := ctx.Middleware(func(mctx context.Context, _ any) (any, error) {
+			stream.SetContext(mctx)
+			close(wsEntered)
+			<-stream.Context().Done()
+			wsCanceled <- stream.Context().Err()
+			return nil, nil
+		})
+		_, callErr := h(ctx, nil)
+		return stream.Close(callErr)
+	})
+	srv.Route("/").GET("/unary", func(ctx Context) error {
+		h := ctx.Middleware(func(mctx context.Context, _ any) (any, error) {
+			close(unaryEntered)
+			<-releaseUnary
+			unaryCtxErr <- mctx.Err()
+			return &binding.HelloRequest{Name: "drained"}, nil
+		})
+		out, callErr := h(ctx, nil)
+		if callErr != nil {
+			return callErr
+		}
+		return ctx.Result(http.StatusOK, out)
+	})
+
+	ep, err := srv.Endpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = srv.Start(context.Background())
+	}()
+	t.Cleanup(func() {
+		_ = srv.Stop(context.Background())
+	})
+
+	client, err := NewClient(context.Background(), WithEndpoint(ep.Host), WithTimeout(serverTimeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+
+	sseStream, err := client.ServerSentEvent(context.Background(), http.MethodGet, "/sse", nil, Accept(sseContentType))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sseStream.CloseSend() }()
+	var first binding.HelloRequest
+	if recvErr := sseStream.Recv(&first); recvErr != nil {
+		t.Fatalf("expected initial SSE event, got %v", recvErr)
+	}
+	if first.GetName() != "ready" {
+		t.Fatalf("expected initial SSE payload ready, got %q", first.GetName())
+	}
+
+	wsStream, err := client.WebSocket(context.Background(), "/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wsStream.CloseSend() }()
+	select {
+	case <-wsEntered:
+	case <-time.After(waitTimeout):
+		t.Fatal("timed out waiting for WebSocket handler")
+	}
+
+	unaryDone := make(chan error, 1)
+	go func() {
+		resp, getErr := http.Get(ep.String() + "/unary")
+		if getErr != nil {
+			unaryDone <- getErr
+			return
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			unaryDone <- fmt.Errorf("unexpected unary status %d", resp.StatusCode)
+			return
+		}
+		unaryDone <- nil
+	}()
+	select {
+	case <-unaryEntered:
+	case <-time.After(waitTimeout):
+		t.Fatal("timed out waiting for unary handler")
+	}
+
+	// Stop with an uncanceled context (matching kratos.App's default zero stopTimeout):
+	// RegisterOnShutdown must cancel active SSE and WebSocket streams immediately
+	// while letting the in-flight unary request finish draining.
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- srv.Stop(context.Background())
+	}()
+
+	select {
+	case sseErr := <-sseCanceled:
+		if !errors.Is(sseErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled for SSE stream, got %v", sseErr)
+		}
+	case <-time.After(waitTimeout):
+		t.Fatal("timed out waiting for SSE stream shutdown cancellation")
+	}
+
+	select {
+	case wsErr := <-wsCanceled:
+		if !errors.Is(wsErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled for WebSocket stream, got %v", wsErr)
+		}
+	case <-time.After(waitTimeout):
+		t.Fatal("timed out waiting for WebSocket stream shutdown cancellation")
+	}
+
+	select {
+	case prematureStop := <-stopDone:
+		t.Fatalf("server stopped before in-flight unary request drained: %v", prematureStop)
+	case <-time.After(drainWait):
+	}
+
+	close(releaseUnary)
+
+	select {
+	case gotUnaryCtxErr := <-unaryCtxErr:
+		if gotUnaryCtxErr != nil {
+			t.Fatalf("expected in-flight unary ctx.Err() to be nil during drain, got %v", gotUnaryCtxErr)
+		}
+	case <-time.After(waitTimeout):
+		t.Fatal("timed out waiting for unary handler completion")
+	}
+
+	select {
+	case gotUnaryErr := <-unaryDone:
+		if gotUnaryErr != nil {
+			t.Fatalf("expected in-flight unary request to succeed, got %v", gotUnaryErr)
+		}
+	case <-time.After(waitTimeout):
+		t.Fatal("timed out waiting for unary HTTP response")
+	}
+
+	select {
+	case stopErr := <-stopDone:
+		if stopErr != nil {
+			t.Fatalf("expected graceful server stop, got %v", stopErr)
+		}
+	case <-time.After(waitTimeout):
+		t.Fatal("timed out waiting for server stop after stream exit and unary drain")
+	}
+}
+
 type closeCountingBody struct {
 	closed int
 }
