@@ -150,38 +150,41 @@ func MethodNotAllowedHandler(handler http.Handler) ServerOption {
 // Server is an HTTP server wrapper.
 type Server struct {
 	*http.Server
-	lis         net.Listener
-	tlsConf     *tls.Config
-	endpoint    *url.URL
-	err         error
-	network     string
-	address     string
-	timeout     time.Duration
-	filters     []FilterFunc
-	middleware  matcher.Matcher
-	decVars     DecodeRequestFunc
-	decQuery    DecodeRequestFunc
-	decBody     DecodeRequestFunc
-	enc         EncodeResponseFunc
-	ene         EncodeErrorFunc
-	strictSlash bool
-	router      *mux.Router
+	lis           net.Listener
+	tlsConf       *tls.Config
+	endpoint      *url.URL
+	err           error
+	network       string
+	address       string
+	timeout       time.Duration
+	filters       []FilterFunc
+	middleware    matcher.Matcher
+	decVars       DecodeRequestFunc
+	decQuery      DecodeRequestFunc
+	decBody       DecodeRequestFunc
+	enc           EncodeResponseFunc
+	ene           EncodeErrorFunc
+	strictSlash   bool
+	router        *mux.Router
+	streamStopCtx context.Context
 }
 
 // NewServer creates an HTTP server by options.
 func NewServer(opts ...ServerOption) *Server {
+	streamStopCtx, cancelStreams := context.WithCancel(context.Background())
 	srv := &Server{
-		network:     "tcp",
-		address:     ":0",
-		timeout:     1 * time.Second,
-		middleware:  matcher.New(),
-		decVars:     DefaultRequestVars,
-		decQuery:    DefaultRequestQuery,
-		decBody:     DefaultRequestDecoder,
-		enc:         DefaultResponseEncoder,
-		ene:         DefaultErrorEncoder,
-		strictSlash: true,
-		router:      mux.NewRouter(),
+		network:       "tcp",
+		address:       ":0",
+		timeout:       1 * time.Second,
+		middleware:    matcher.New(),
+		decVars:       DefaultRequestVars,
+		decQuery:      DefaultRequestQuery,
+		decBody:       DefaultRequestDecoder,
+		enc:           DefaultResponseEncoder,
+		ene:           DefaultErrorEncoder,
+		strictSlash:   true,
+		router:        mux.NewRouter(),
+		streamStopCtx: streamStopCtx,
 	}
 	srv.router.NotFoundHandler = http.DefaultServeMux
 	srv.router.MethodNotAllowedHandler = http.DefaultServeMux
@@ -194,6 +197,7 @@ func NewServer(opts ...ServerOption) *Server {
 		Handler:   FilterChain(srv.filters...)(srv.router),
 		TLSConfig: srv.tlsConf,
 	}
+	srv.RegisterOnShutdown(cancelStreams)
 	return srv
 }
 
@@ -268,13 +272,14 @@ func (s *Server) filter() mux.MiddlewareFunc {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			var (
-				ctx    context.Context
-				cancel context.CancelFunc
+				connCtx = req.Context()
+				ctx     context.Context
+				cancel  context.CancelFunc
 			)
 			if s.timeout > 0 {
-				ctx, cancel = context.WithTimeout(req.Context(), s.timeout)
+				ctx, cancel = context.WithTimeout(connCtx, s.timeout)
 			} else {
-				ctx, cancel = context.WithCancel(req.Context())
+				ctx, cancel = context.WithCancel(connCtx)
 			}
 			defer cancel()
 
@@ -291,6 +296,8 @@ func (s *Server) filter() mux.MiddlewareFunc {
 				replyHeader:  headerCarrier(w.Header()),
 				request:      req,
 				response:     w,
+				connCtx:      connCtx,
+				stopCtx:      s.streamStopCtx,
 			}
 			if s.endpoint != nil {
 				tr.endpoint = s.endpoint.String()
