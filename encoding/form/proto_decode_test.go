@@ -346,3 +346,30 @@ func BenchmarkParseURLQueryMapKey(b *testing.B) {
 		})
 	}
 }
+
+func TestDecodeBytesRoundTrip(t *testing.T) {
+	for _, raw := range [][]byte{{0xfb, 0xff, 0xfe}, []byte("123"), []byte("a"), {0xff}} {
+		vals, err := EncodeValues(&complex.Complex{Byte: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := &complex.Complex{}
+		if err := DecodeValues(out, vals); err != nil {
+			t.Fatalf("decode %v: %v", raw, err)
+		}
+		if !reflect.DeepEqual(out.Byte, raw) {
+			t.Errorf("want %v, got %v", raw, out.Byte)
+		}
+	}
+	// unpadded URL-safe encoding is also accepted
+	out := &complex.Complex{}
+	if err := DecodeValues(out, url.Values{"byte": {"-__-"}, "bytes": {"-w"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(out.Byte, []byte{0xfb, 0xff, 0xfe}) {
+		t.Errorf("got %v", out.Byte)
+	}
+	if out.Bytes == nil || !reflect.DeepEqual(out.Bytes.Value, []byte{0xfb}) {
+		t.Errorf("got %v", out.Bytes)
+	}
+}
