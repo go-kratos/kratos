@@ -244,7 +244,11 @@ func parseMessage(md protoreflect.MessageDescriptor, value string) (protoreflect
 		if err != nil {
 			return protoreflect.Value{}, err
 		}
-		msg = timestamppb.New(t)
+		ts := timestamppb.New(t)
+		if err := ts.CheckValid(); err != nil {
+			return protoreflect.Value{}, err
+		}
+		msg = ts
 	case "google.protobuf.Duration":
 		if value == nullStr {
 			break

@@ -1,11 +1,16 @@
 package form
 
 import (
+	"net/url"
 	"testing"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -80,6 +85,82 @@ func TestTimestampRoundTrip(t *testing.T) {
 				t.Fatalf("timestamp round trip = %v, want %v (query %q)", got.Timestamp.AsTime(), want.Timestamp.AsTime(), values.Get("timestamp"))
 			}
 		})
+	}
+}
+
+func TestTimestampBounds(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"0001-01-01T01:00:00+01:00", "0001-01-01T00:00:00Z"},
+		{"9999-12-31T22:59:59.999999999-01:00", "9999-12-31T23:59:59.999999999Z"},
+	} {
+		msg := &complex.Complex{}
+		if err := DecodeValues(msg, url.Values{"timestamp": {tc.input}}); err != nil {
+			t.Fatal(err)
+		}
+		values, err := EncodeValues(msg)
+		if err != nil || values.Get("timestamp") != tc.want {
+			t.Errorf("round trip of %q = %v, %v, want %q", tc.input, values, err, tc.want)
+		}
+	}
+}
+
+func TestEncodeValuesInvalidTimestamp(t *testing.T) {
+	for _, ts := range []*timestamppb.Timestamp{
+		{Seconds: -62135596801, Nanos: 999999999},
+		{Seconds: 253402300800},
+		{Nanos: -1},
+		{Nanos: 1000000000},
+	} {
+		values, err := EncodeValues(&complex.Complex{Timestamp: ts})
+		if err == nil || len(values) != 0 {
+			t.Errorf("EncodeValues(%v) = %v, %v, want an error and no timestamp fields", ts, values, err)
+		}
+	}
+}
+
+func TestEncodeValuesTimestampMap(t *testing.T) {
+	// Use a copy of Complex with a map<string, google.protobuf.Timestamp> field.
+	desc := (&complex.Complex{}).ProtoReflect().Descriptor()
+	file := protodesc.ToFileDescriptorProto(desc.ParentFile())
+	field := desc.Fields().ByName("map")
+	entry := file.MessageType[desc.Index()].NestedType[field.Message().Index()]
+	value := entry.Field[field.MapValue().Index()]
+	timestamp := protodesc.ToFieldDescriptorProto(desc.Fields().ByName("timestamp"))
+	value.Type, value.TypeName = timestamp.Type, timestamp.TypeName
+	fd, err := protodesc.NewFile(file, protoregistry.GlobalFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := dynamicpb.NewMessage(fd.Messages().ByName(desc.Name()))
+	times := msg.Mutable(msg.Descriptor().Fields().ByName(field.Name())).Map()
+	key := protoreflect.ValueOfString("start").MapKey()
+	for _, ts := range []*timestamppb.Timestamp{{}, {Seconds: 253402300800}} {
+		times.Set(key, protoreflect.ValueOfMessage(ts.ProtoReflect()))
+		values, err := EncodeValues(msg)
+		if ts.IsValid() {
+			if err != nil || values.Get("map[start]") != "1970-01-01T00:00:00Z" {
+				t.Errorf("valid timestamp map = %v, %v", values, err)
+			}
+		} else if err == nil {
+			t.Errorf("expected timestamp map error, got %v", values)
+		}
+	}
+}
+
+func TestDecodeValuesInvalidTimestamp(t *testing.T) {
+	for _, input := range []string{
+		"0000-12-31T23:59:59.999999999Z",
+		"0001-01-01T00:00:00+01:00",
+		"9999-12-31T23:59:59-01:00",
+	} {
+		msg := &complex.Complex{}
+		err := DecodeValues(msg, url.Values{"timestamp": {input}})
+		if err == nil || msg.Timestamp != nil {
+			t.Errorf("DecodeValues(%q) = %v, %v, want an error and no timestamp", input, msg.Timestamp, err)
+		}
 	}
 }
 
