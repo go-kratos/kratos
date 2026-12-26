@@ -2,25 +2,22 @@ package form
 
 import (
 	"encoding/base64"
-	"fmt"
 	"math"
 	"strings"
 	"time"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
 	// timestamp
 	timestampMessageFullname    protoreflect.FullName    = "google.protobuf.Timestamp"
-	maxTimestampSeconds                                  = 253402300799
-	minTimestampSeconds                                  = -6213559680013
 	timestampSecondsFieldNumber protoreflect.FieldNumber = 1
 	timestampNanosFieldNumber   protoreflect.FieldNumber = 2
 
 	// duration
 	durationMessageFullname    protoreflect.FullName    = "google.protobuf.Duration"
-	secondsInNanos                                      = 999999999
 	durationSecondsFieldNumber protoreflect.FieldNumber = 1
 	durationNanosFieldNumber   protoreflect.FieldNumber = 2
 
@@ -40,19 +37,16 @@ func marshalTimestamp(m protoreflect.Message) (string, error) {
 	fdSeconds := fds.ByNumber(timestampSecondsFieldNumber)
 	fdNanos := fds.ByNumber(timestampNanosFieldNumber)
 
-	secsVal := m.Get(fdSeconds)
-	nanosVal := m.Get(fdNanos)
-	secs := secsVal.Int()
-	nanos := nanosVal.Int()
-	if secs < minTimestampSeconds || secs > maxTimestampSeconds {
-		return "", fmt.Errorf("%s: seconds out of range %v", timestampMessageFullname, secs)
+	ts := &timestamppb.Timestamp{
+		Seconds: m.Get(fdSeconds).Int(),
+		Nanos:   int32(m.Get(fdNanos).Int()),
 	}
-	if nanos < 0 || nanos > secondsInNanos {
-		return "", fmt.Errorf("%s: nanos out of range %v", timestampMessageFullname, nanos)
+	if err := ts.CheckValid(); err != nil {
+		return "", err
 	}
 	// Uses RFC 3339, where generated output will be Z-normalized and uses 0, 3,
 	// 6 or 9 fractional digits.
-	t := time.Unix(secs, nanos).UTC()
+	t := ts.AsTime()
 	x := t.Format("2006-01-02T15:04:05.000000000")
 	x = strings.TrimSuffix(x, "000")
 	x = strings.TrimSuffix(x, "000")

@@ -2,6 +2,7 @@ package form
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -12,6 +13,8 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
+
+var errUnsupportedMessageType = errors.New("unsupported message type")
 
 // EncodeValues encode a message into url values.
 func EncodeValues(msg any) (url.Values, error) {
@@ -74,7 +77,11 @@ func encodeByField(u url.Values, path string, m protoreflect.Message) (finalErr 
 				u.Set(newPath, value)
 				return true
 			}
-			if err = encodeByField(u, newPath, v.Message()); err != nil {
+			// Only ordinary nested messages should expand into dotted fields.
+			if errors.Is(err, errUnsupportedMessageType) {
+				err = encodeByField(u, newPath, v.Message())
+			}
+			if err != nil {
 				finalErr = err
 			}
 		default:
@@ -103,20 +110,26 @@ func encodeRepeatedField(fieldDescriptor protoreflect.FieldDescriptor, list prot
 
 func encodeMapField(fieldDescriptor protoreflect.FieldDescriptor, mp protoreflect.Map) (map[string]string, error) {
 	m := make(map[string]string)
+	var finalErr error
 	mp.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
 		key, err := EncodeField(fieldDescriptor.MapKey(), k.Value())
 		if err != nil {
+			finalErr = err
 			return false
 		}
 		value, err := EncodeField(fieldDescriptor.MapValue(), v)
 		if err != nil {
+			// Keep skipping unsupported map values, but report invalid ones.
+			if !errors.Is(err, errUnsupportedMessageType) {
+				finalErr = err
+			}
 			return false
 		}
 		m[key] = value
 		return true
 	})
 
-	return m, nil
+	return m, finalErr
 }
 
 // EncodeField encode proto message filed
@@ -171,7 +184,7 @@ func encodeMessage(msgDescriptor protoreflect.MessageDescriptor, value protorefl
 		}
 		return strings.Join(paths, ","), nil
 	default:
-		return "", fmt.Errorf("unsupported message type: %q", string(msgDescriptor.FullName()))
+		return "", fmt.Errorf("%w: %q", errUnsupportedMessageType, msgDescriptor.FullName())
 	}
 }
 
