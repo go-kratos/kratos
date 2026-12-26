@@ -135,12 +135,19 @@ func PathPrefix(prefix string) ServerOption {
 	}
 }
 
+// NotFoundHandler sets the handler for requests that match no route.
+// By default such requests get a 404 response. Unmatched requests are not
+// passed to http.DefaultServeMux, which may hold handlers registered by
+// imported packages (for example net/http/pprof). To route them there,
+// pass http.DefaultServeMux explicitly.
 func NotFoundHandler(handler http.Handler) ServerOption {
 	return func(s *Server) {
 		s.router.NotFoundHandler = handler
 	}
 }
 
+// MethodNotAllowedHandler sets the handler for requests that match a route's
+// path but not its method. By default such requests get a 405 response.
 func MethodNotAllowedHandler(handler http.Handler) ServerOption {
 	return func(s *Server) {
 		s.router.MethodNotAllowedHandler = handler
@@ -183,8 +190,6 @@ func NewServer(opts ...ServerOption) *Server {
 		strictSlash: true,
 		router:      mux.NewRouter(),
 	}
-	srv.router.NotFoundHandler = http.DefaultServeMux
-	srv.router.MethodNotAllowedHandler = http.DefaultServeMux
 	for _, o := range opts {
 		o(srv)
 	}

@@ -380,6 +380,41 @@ func TestNotFoundHandler(t *testing.T) {
 	}
 }
 
+func TestUnmatchedRequestsDoNotReachDefaultServeMux(t *testing.T) {
+	// Handlers registered on http.DefaultServeMux by imported packages
+	// (net/http/pprof, expvar, ...) must not be exposed on the server.
+	const leakPath = "/kratos-test/default-serve-mux-leak"
+	http.HandleFunc(leakPath, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "leaked")
+	})
+
+	srv := NewServer()
+	srv.Route("/").GET("/hello", func(ctx Context) error {
+		return ctx.String(http.StatusOK, "hello")
+	})
+
+	tests := []struct {
+		method string
+		path   string
+		code   int
+	}{
+		{http.MethodGet, leakPath, http.StatusNotFound},
+		{http.MethodGet, "/debug/pprof/", http.StatusNotFound},
+		{http.MethodPost, "/hello", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/hello", http.StatusOK},
+	}
+	for _, test := range tests {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(test.method, test.path, nil))
+		if rec.Code != test.code {
+			t.Errorf("%s %s: expected status %d, got %d", test.method, test.path, test.code, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "leaked") {
+			t.Errorf("%s %s: request was served by http.DefaultServeMux", test.method, test.path)
+		}
+	}
+}
+
 func TestMethodNotAllowedHandler(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := NewServer(MethodNotAllowedHandler(mux))
