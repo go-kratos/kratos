@@ -460,18 +460,26 @@ func (s *sseClientStream) readEvent() (string, []byte, error) {
 	for s.scanner.Scan() {
 		line := s.scanner.Text()
 		if line == "" {
-			if event == "" && data.Len() == 0 {
+			// Even an empty data field appends a newline. Without one,
+			// reset the event type and wait for the next block.
+			if data.Len() == 0 {
+				event = ""
 				continue
 			}
 			return event, bytes.TrimSuffix(data.Bytes(), []byte("\n")), nil
 		}
 		switch {
 		case strings.HasPrefix(line, "event:"):
-			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			event = strings.TrimPrefix(strings.TrimPrefix(line, "event:"), " ")
 		case strings.HasPrefix(line, "data:"):
 			value := strings.TrimPrefix(line, "data:")
 			value = strings.TrimPrefix(value, " ")
 			data.WriteString(value)
+			data.WriteByte('\n')
+		// SSE fields without a colon have an empty value.
+		case line == "event":
+			event = ""
+		case line == "data":
 			data.WriteByte('\n')
 		}
 	}
