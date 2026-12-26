@@ -48,6 +48,27 @@ func TestDecodeValues(t *testing.T) {
 	}
 }
 
+func TestMapKeysWithDotsRoundTrip(t *testing.T) {
+	in := &complex.Complex{Map: map[string]string{
+		"env":                    "prod",
+		"app.version":            "v1",
+		"app.kubernetes.io/name": "kratos",
+	}}
+	values, err := EncodeValues(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values.Set("map.region", "east")
+	out := &complex.Complex{}
+	if err := DecodeValues(out, values); err != nil {
+		t.Fatal(err)
+	}
+	in.Map["region"] = "east"
+	if !reflect.DeepEqual(out.Map, in.Map) {
+		t.Errorf("got %v, want %v", out.Map, in.Map)
+	}
+}
+
 func TestGetFieldDescriptor(t *testing.T) {
 	comp := &complex.Complex{}
 
