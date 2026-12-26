@@ -346,3 +346,13 @@ func BenchmarkParseURLQueryMapKey(b *testing.B) {
 		})
 	}
 }
+
+func TestDecodeMapKeyWithDot(t *testing.T) {
+	comp := &complex.Complex{}
+	if err := DecodeValues(comp, url.Values{"map[app.kubernetes.io/name]": {"kratos"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := comp.Map["app.kubernetes.io/name"]; got != "kratos" {
+		t.Errorf("want %q, got %q (map: %v)", "kratos", got, comp.Map)
+	}
+}
