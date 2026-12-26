@@ -156,6 +156,39 @@ func TestServerSentEventStreamUsesClientMiddleware(t *testing.T) {
 	}
 }
 
+func TestSSEClientStreamDispatch(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		stream string
+		want   string
+	}{
+		{"message without data", "event: message\n\ndata: next\n\n", "next"},
+		{"error without data", "event: error\r\n\r\ndata: next\r\n\r\n", "next"},
+		{"empty data", "data:\n\n", ""},
+		{"bare data", "data\n\n", ""},
+		{"multiline data", "data: first\ndata\ndata: third\n\n", "first\n\nthird"},
+		{"reset event", "event: error\nevent\ndata: next\n\n", "next"},
+		{"significant space", "event:  message\ndata: ignored\n\ndata: next\n\n", "next"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res := &http.Response{Body: io.NopCloser(strings.NewReader(tt.stream))}
+			stream := newSSEClientStream(context.Background(), res, streamTestCodec{})
+			defer func() { _ = stream.CloseSend() }()
+
+			var out binding.HelloRequest
+			if err := stream.Recv(&out); err != nil {
+				t.Fatal(err)
+			}
+			if got := out.GetName(); got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+			if err := stream.Recv(&out); !errors.Is(err, io.EOF) {
+				t.Fatalf("expected EOF, got %v", err)
+			}
+		})
+	}
+}
+
 func TestSSEClientStreamClosesBodyOnEOF(t *testing.T) {
 	body := &closeCountingBody{}
 	res := &http.Response{Header: make(http.Header), Body: body}
