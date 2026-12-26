@@ -223,7 +223,10 @@ func parseField(fd protoreflect.FieldDescriptor, value string) (protoreflect.Val
 	case protoreflect.BytesKind:
 		v, err := base64.StdEncoding.DecodeString(value)
 		if err != nil {
-			return protoreflect.Value{}, err
+			// EncodeField writes bytes fields with base64.URLEncoding, so accept it as well.
+			if v, err = base64.URLEncoding.DecodeString(value); err != nil {
+				return protoreflect.Value{}, err
+			}
 		}
 		return protoreflect.ValueOfBytes(v), nil
 	case protoreflect.MessageKind, protoreflect.GroupKind:
