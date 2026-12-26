@@ -62,19 +62,24 @@ type ClientStream interface {
 }
 
 type serverStream struct {
-	ctx       context.Context
-	req       *stdhttp.Request
-	res       stdhttp.ResponseWriter
-	mode      streamMode
-	conn      *websocket.Conn
-	header    metadata.MD
-	trailer   metadata.MD
-	encoder   encoding.Codec
-	decoder   encoding.Codec
-	started   bool
-	writeMu   sync.Mutex
-	upgrader  websocket.Upgrader
-	bodyField string
+	ctx               context.Context
+	connCtx           context.Context
+	stopCtx           context.Context
+	cancelCtx         context.CancelCauseFunc
+	stopConnWatch     func() bool
+	stopShutdownWatch func() bool
+	req               *stdhttp.Request
+	res               stdhttp.ResponseWriter
+	mode              streamMode
+	conn              *websocket.Conn
+	header            metadata.MD
+	trailer           metadata.MD
+	encoder           encoding.Codec
+	decoder           encoding.Codec
+	started           bool
+	writeMu           sync.Mutex
+	upgrader          websocket.Upgrader
+	bodyField         string
 }
 
 // ServerStreamOption customizes a server stream created by the HTTP transport.
@@ -92,12 +97,15 @@ func WithStreamBodyField(name string) ServerStreamOption {
 
 // NewServerSentEventServerStream returns a stream that writes server messages as SSE events.
 func NewServerSentEventServerStream(ctx Context) ServerStream {
+	connCtx, stopCtx := streamLifecycleContexts(ctx)
 	s := &serverStream{
-		ctx:  detachStreamContext(ctx),
-		req:  ctx.Request(),
-		res:  ctx.Response(),
-		mode: streamModeSSE,
+		connCtx: connCtx,
+		stopCtx: stopCtx,
+		req:     ctx.Request(),
+		res:     ctx.Response(),
+		mode:    streamModeSSE,
 	}
+	s.SetContext(ctx)
 	s.encoder = streamCodecFromHeaders(s.req.Header, "Accept", "Content-Type")
 	s.decoder = streamCodecFromHeaders(s.req.Header, "Content-Type", "Accept")
 	return s
@@ -105,12 +113,15 @@ func NewServerSentEventServerStream(ctx Context) ServerStream {
 
 // NewWebSocketServerStream upgrades the current request and returns a WebSocket stream.
 func NewWebSocketServerStream(ctx Context, opts ...ServerStreamOption) (ServerStream, error) {
+	connCtx, stopCtx := streamLifecycleContexts(ctx)
 	s := &serverStream{
-		ctx:  detachStreamContext(ctx),
-		req:  ctx.Request(),
-		res:  ctx.Response(),
-		mode: streamModeWebSocket,
+		connCtx: connCtx,
+		stopCtx: stopCtx,
+		req:     ctx.Request(),
+		res:     ctx.Response(),
+		mode:    streamModeWebSocket,
 	}
+	s.SetContext(ctx)
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -118,21 +129,86 @@ func NewWebSocketServerStream(ctx Context, opts ...ServerStreamOption) (ServerSt
 	s.decoder = streamCodecFromHeaders(s.req.Header, "Content-Type", "Accept")
 	conn, err := s.upgrader.Upgrade(ctx.Response(), ctx.Request(), nil)
 	if err != nil {
+		s.releaseContext()
 		return nil, err
 	}
 	s.conn = conn
 	return s, nil
 }
 
-// SetContext stores the streaming handler context. The server timeout and
-// cancellation are detached so a long-lived stream is not torn down by the
-// per-request server timeout; only the context values (tracing, auth, metadata
-// injected by middleware) are preserved. The stream lifecycle is instead driven
-// by Send/Recv errors and the read/write deadlines set via SetReadDeadline and
-// SetWriteDeadline. This mirrors how the gRPC transport leaves streams on the
-// connection-scoped context rather than the per-request timeout context.
+// SetContext stores the streaming handler context. The per-request server timeout
+// is detached so a long-lived stream is not torn down by s.timeout, while context
+// values injected by middleware, underlying connection cancellation (such as client
+// disconnect on SSE), and server graceful shutdown (via http.Server.RegisterOnShutdown)
+// are preserved.
 func (s *serverStream) SetContext(ctx context.Context) {
-	s.ctx = detachStreamContext(ctx)
+	s.stopWatches()
+	base := detachStreamContext(ctx)
+	if s.connCtx == nil && s.stopCtx == nil {
+		s.connCtx, s.stopCtx = streamLifecycleContexts(base)
+	}
+	hasConnCancel := s.connCtx != nil && s.connCtx.Done() != nil
+	hasStopCancel := s.stopCtx != nil && s.stopCtx.Done() != nil
+	if !hasConnCancel && !hasStopCancel {
+		s.ctx = base
+		s.cancelCtx = nil
+		return
+	}
+	streamCtx, cancel := context.WithCancelCause(base)
+	s.ctx = streamCtx
+	s.cancelCtx = cancel
+	var stopConn, stopShutdown func() bool
+	if hasConnCancel {
+		connCtx := s.connCtx
+		stopConn = context.AfterFunc(connCtx, func() {
+			cancel(context.Cause(connCtx))
+		})
+	}
+	if hasStopCancel {
+		stopCtx := s.stopCtx
+		stopShutdown = context.AfterFunc(stopCtx, func() {
+			cancel(context.Cause(stopCtx))
+		})
+	}
+	if stopConn != nil && stopShutdown != nil {
+		context.AfterFunc(streamCtx, func() {
+			stopConn()
+			stopShutdown()
+		})
+	}
+	s.stopConnWatch = stopConn
+	s.stopShutdownWatch = stopShutdown
+}
+
+func (s *serverStream) stopWatches() {
+	if s.stopConnWatch != nil {
+		s.stopConnWatch()
+		s.stopConnWatch = nil
+	}
+	if s.stopShutdownWatch != nil {
+		s.stopShutdownWatch()
+		s.stopShutdownWatch = nil
+	}
+}
+
+func (s *serverStream) releaseContext() {
+	s.stopWatches()
+	if s.cancelCtx != nil {
+		s.cancelCtx(context.Canceled)
+		s.cancelCtx = nil
+	}
+}
+
+func streamLifecycleContexts(ctx context.Context) (context.Context, context.Context) {
+	tr, ok := transport.FromServerContext(ctx)
+	if !ok {
+		return nil, nil
+	}
+	htr, ok := tr.(*Transport)
+	if !ok {
+		return nil, nil
+	}
+	return htr.connCtx, htr.stopCtx
 }
 
 // detachStreamContext returns a context that keeps the values of ctx but drops
@@ -278,6 +354,7 @@ func (s *serverStream) RecvMsg(m any) error {
 }
 
 func (s *serverStream) Close(err error) error {
+	defer s.releaseContext()
 	switch s.mode {
 	case streamModeSSE:
 		if err == nil {
