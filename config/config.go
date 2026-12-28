@@ -129,6 +129,9 @@ func (c *config) Value(key string) Value {
 }
 
 func (c *config) Scan(v any) error {
+	if merger := newFieldMerger(v); merger != nil && len(c.opts.sources) > 0 {
+		return scanFromSources(c, v, merger)
+	}
 	data, err := c.reader.Source()
 	if err != nil {
 		return err
