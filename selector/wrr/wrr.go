@@ -2,6 +2,7 @@ package wrr
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/go-kratos/kratos/v3/selector"
@@ -23,31 +24,56 @@ type options struct{}
 
 // Balancer is a wrr balancer.
 type Balancer struct {
-	mu            sync.Mutex
-	currentWeight map[string]float64
-	lastNodes     []selector.WeightedNode
+	mu        sync.Mutex
+	order     []nodeWeight
+	spare     []nodeWeight
+	byAddress map[string]int
 }
 
-// equalNodes checks if two slices of WeightedNode contain the same nodes
-func equalNodes(a, b []selector.WeightedNode) bool {
-	if len(a) != len(b) {
+type nodeWeight struct {
+	address string
+	slot    int // First occurrence of this address owns its running weight.
+	current float64
+}
+
+func (p *Balancer) sameOrder(nodes []selector.WeightedNode) bool {
+	if len(nodes) != len(p.order) {
 		return false
 	}
-
-	// Create a map of addresses from slice a
-	aMap := make(map[string]bool, len(a))
-	for _, node := range a {
-		aMap[node.Address()] = true
-	}
-
-	// Check if all nodes in slice b exist in slice a
-	for _, node := range b {
-		if !aMap[node.Address()] {
+	for i, node := range nodes {
+		if node.Address() != p.order[i].address {
 			return false
 		}
 	}
-
 	return true
+}
+
+// Carry weights by address when discovery or a request filter changes the order.
+// Build in a separate slice so a move cannot overwrite a weight still needed.
+func (p *Balancer) reorder(nodes []selector.WeightedNode) {
+	next := slices.Grow(p.spare, len(nodes))[:len(nodes)]
+	for i, node := range nodes {
+		address := node.Address()
+		next[i] = nodeWeight{address: address}
+		if slot, ok := p.byAddress[address]; ok {
+			next[i].current = p.order[slot].current
+		}
+	}
+
+	clear(p.byAddress)
+	for i := range next {
+		address := next[i].address
+		slot, ok := p.byAddress[address]
+		if !ok {
+			slot = i
+			p.byAddress[address] = i
+		}
+		next[i].slot = slot
+	}
+
+	// Drop references to departed addresses before reusing the storage.
+	clear(p.order)
+	p.spare, p.order = p.order[:0], next
 }
 
 // New random a selector.
@@ -64,43 +90,27 @@ func (p *Balancer) Pick(_ context.Context, nodes []selector.WeightedNode) (selec
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// Check if the node list has changed
-	if !equalNodes(p.lastNodes, nodes) {
-		// Update lastNodes
-		p.lastNodes = make([]selector.WeightedNode, len(nodes))
-		copy(p.lastNodes, nodes)
-
-		// Create a set of current node addresses for cleanup
-		currentNodes := make(map[string]bool, len(nodes))
-		for _, node := range nodes {
-			currentNodes[node.Address()] = true
-		}
-
-		// Clean up stale entries from currentWeight map
-		for address := range p.currentWeight {
-			if !currentNodes[address] {
-				delete(p.currentWeight, address)
-			}
-		}
+	if !p.sameOrder(nodes) {
+		p.reorder(nodes)
 	}
 
-	var totalWeight float64
+	// Smooth weighted round robin. Keep the live node and its effective
+	// weight fresh even when the address order is unchanged.
 	var selected selector.WeightedNode
-	var selectWeight float64
-
-	// nginx wrr load balancing algorithm: http://blog.csdn.net/zhangskd/article/details/50194069
-	for _, node := range nodes {
-		totalWeight += node.Weight()
-		cwt := p.currentWeight[node.Address()]
-		// current += effectiveWeight
-		cwt += node.Weight()
-		p.currentWeight[node.Address()] = cwt
-		if selected == nil || selectWeight < cwt {
-			selectWeight = cwt
+	var totalWeight, selectWeight float64
+	var selectedSlot int
+	for i, node := range nodes {
+		weight := node.Weight()
+		totalWeight += weight
+		slot := p.order[i].slot
+		p.order[slot].current += weight
+		if selected == nil || selectWeight < p.order[slot].current {
 			selected = node
+			selectedSlot = slot
+			selectWeight = p.order[slot].current
 		}
 	}
-	p.currentWeight[selected.Address()] = selectWeight - totalWeight
+	p.order[selectedSlot].current = selectWeight - totalWeight
 
 	d := selected.Pick()
 	return selected, d, nil
@@ -123,5 +133,5 @@ type Builder struct{}
 
 // Build creates Balancer
 func (b *Builder) Build() selector.Balancer {
-	return &Balancer{currentWeight: make(map[string]float64)}
+	return &Balancer{byAddress: make(map[string]int)}
 }
