@@ -38,7 +38,8 @@ func (w *watcher) Next() ([]*config.KeyValue, error) {
 	case <-w.ctx.Done():
 		return nil, w.ctx.Err()
 	case event := <-w.fw.Events:
-		if event.Has(fsnotify.Rename) {
+		// Replacing a watched file can remove the old inode without a Rename event.
+		if event.Has(fsnotify.Rename) || (event.Has(fsnotify.Remove) && event.Name == filepath.Clean(w.f.path)) {
 			if _, err := os.Stat(event.Name); err == nil || os.IsExist(err) {
 				if err := w.fw.Add(event.Name); err != nil {
 					return nil, err
