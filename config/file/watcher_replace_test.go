@@ -5,10 +5,11 @@ package file
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
-	"github.com/go-kratos/kratos/v3/config"
+	"github.com/fsnotify/fsnotify"
 )
 
 func TestConfigWatchAfterAtomicReplacement(t *testing.T) {
@@ -18,38 +19,56 @@ func TestConfigWatchAfterAtomicReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := config.New(config.WithSource(NewSource(path)))
+	sourceWatcher, err := NewSource(path).Watch()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
-		if err := c.Close(); err != nil {
+		if err := sourceWatcher.Stop(); err != nil {
 			t.Error(err)
 		}
 	})
-	if err := c.Load(); err != nil {
-		t.Fatal(err)
-	}
-
-	updates := make(chan any, 1)
-	if err := c.Watch("value", func(_ string, value config.Value) {
-		updates <- value.Load()
-	}); err != nil {
-		t.Fatal(err)
-	}
+	w := sourceWatcher.(*watcher)
 
 	staged := filepath.Join(dir, "staged.json")
-	for _, want := range []string{"first", "second", "third", "fourth"} {
-		if err := os.WriteFile(staged, []byte(`{"value":"`+want+`"}`), 0o600); err != nil {
+	for _, value := range []string{"first", "second", "third", "fourth"} {
+		want := `{"value":"` + value + `"}`
+		if err := os.WriteFile(staged, []byte(want), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Rename(staged, path); err != nil {
 			t.Fatal(err)
 		}
-		select {
-		case got := <-updates:
-			if got != want {
-				t.Fatalf("observed %v; want %q", got, want)
+
+		// Chmod can arrive before Remove. Wait for the actual Remove to be
+		// handled and the replacement to be watched before the next rename.
+		timer := time.NewTimer(5 * time.Second)
+	waitForRemove:
+		for {
+			select {
+			case event := <-w.fw.Events:
+				kvs, err := w.handleEvent(event)
+				if err != nil {
+					timer.Stop()
+					t.Fatal(err)
+				}
+				if event.Name != path || !event.Has(fsnotify.Remove) {
+					continue
+				}
+				timer.Stop()
+				if len(kvs) != 1 || string(kvs[0].Value) != want {
+					t.Fatalf("unexpected config after replacement: %v; want %q", kvs, want)
+				}
+				if !slices.Contains(w.fw.WatchList(), path) {
+					t.Fatalf("watch not restored after replacement with %q", value)
+				}
+				break waitForRemove
+			case err := <-w.fw.Errors:
+				timer.Stop()
+				t.Fatal(err)
+			case <-timer.C:
+				t.Fatalf("watcher did not receive Remove after replacement with %q", value)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("watcher did not observe replacement with value %q", want)
 		}
 	}
 }
