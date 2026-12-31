@@ -12,6 +12,9 @@ func TestResolveDir(t *testing.T) {
 		t.Fatalf("os.Getwd() error = %v", err)
 	}
 
+	// Include the current volume so filepath.IsAbs treats the path as absolute on Windows too.
+	absPath := filepath.Join(filepath.VolumeName(cwd)+string(filepath.Separator), "absolute", "path")
+
 	tests := []struct {
 		name  string
 		input string
@@ -19,8 +22,8 @@ func TestResolveDir(t *testing.T) {
 	}{
 		{
 			name:  "absolute path is unchanged",
-			input: "/absolute/path",
-			want:  "/absolute/path",
+			input: absPath,
+			want:  absPath,
 		},
 		{
 			name:  "relative path becomes absolute",
