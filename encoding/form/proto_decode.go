@@ -221,7 +221,7 @@ func parseField(fd protoreflect.FieldDescriptor, value string) (protoreflect.Val
 	case protoreflect.StringKind:
 		return protoreflect.ValueOfString(value), nil
 	case protoreflect.BytesKind:
-		v, err := base64.StdEncoding.DecodeString(value)
+		v, err := decodeBase64(value)
 		if err != nil {
 			return protoreflect.Value{}, err
 		}
@@ -299,11 +299,9 @@ func parseMessage(md protoreflect.MessageDescriptor, value string) (protoreflect
 	case "google.protobuf.StringValue":
 		msg = wrapperspb.String(value)
 	case "google.protobuf.BytesValue":
-		v, err := base64.StdEncoding.DecodeString(value)
+		v, err := decodeBase64(value)
 		if err != nil {
-			if v, err = base64.URLEncoding.DecodeString(value); err != nil {
-				return protoreflect.Value{}, err
-			}
+			return protoreflect.Value{}, err
 		}
 		msg = wrapperspb.Bytes(v)
 	case "google.protobuf.FieldMask":
@@ -378,4 +376,20 @@ func parseURLQueryMapKey(key string) (string, string, error) {
 	}
 
 	return key[:startIndex], key[startIndex+1 : endIndex], nil
+}
+
+// decodeBase64 accepts standard and URL-safe base64, padded or not.
+func decodeBase64(value string) ([]byte, error) {
+	var (
+		v   []byte
+		err error
+	)
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.RawURLEncoding,
+	} {
+		if v, err = enc.DecodeString(value); err == nil {
+			return v, nil
+		}
+	}
+	return nil, err
 }
