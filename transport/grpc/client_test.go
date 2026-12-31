@@ -347,6 +347,12 @@ func newStreamTestServer(t *testing.T) string {
 		case "/test.Stream/Hang":
 			<-ss.Context().Done()
 			return ss.Context().Err()
+		case "/test.Stream/Stall": // send one message, then nothing more
+			if err := ss.SendMsg(&emptypb.Empty{}); err != nil {
+				return err
+			}
+			<-ss.Context().Done()
+			return ss.Context().Err()
 		}
 		return status.Error(codes.Unimplemented, method)
 	}))
@@ -456,6 +462,57 @@ func TestStreamTimeoutReleasedWhenStreamEnds(t *testing.T) {
 			t.Errorf("expected the stream timeout context to be canceled, got %v", stream.Context().Err())
 		}
 	})
+}
+
+// TestStreamTimeoutInterruptsStalledStream checks on a real stream that a short
+// WithStreamTimeout ends a RecvMsg blocked on a stalled server, and that the
+// stream contexts are done afterwards. The parent context has a much later
+// deadline, so only the stream timeout can unblock the call in time.
+func TestStreamTimeoutInterruptsStalledStream(t *testing.T) {
+	addr := newStreamTestServer(t)
+	conn, err := NewClient(context.Background(), WithEndpoint(addr), WithStreamTimeout(500*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	parent, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream, err := conn.NewStream(parent, &grpc.StreamDesc{ServerStreams: true}, "/test.Stream/Stall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, ok := stream.(*wrappedClientStream)
+	if !ok {
+		t.Fatalf("unexpected stream type %T", stream)
+	}
+	if err = stream.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	if err = stream.RecvMsg(&emptypb.Empty{}); err != nil {
+		t.Fatalf("expected one message before the stream stalls, got %v", err)
+	}
+
+	err = stream.RecvMsg(&emptypb.Empty{})
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("expected codes.DeadlineExceeded from RecvMsg, got %v", err)
+	}
+	if parent.Err() != nil {
+		t.Fatalf("stream ended by the parent context, not by the stream timeout: %v", parent.Err())
+	}
+	// Do not check which error the contexts report: gRPC can return
+	// DeadlineExceeded from RecvMsg just before the local timer fires, and the
+	// context is then released as canceled.
+	for name, ctx := range map[string]context.Context{
+		"wrapper":    w.Context(),
+		"underlying": w.ClientStream.Context(),
+	} {
+		select {
+		case <-ctx.Done():
+		case <-parent.Done():
+			t.Errorf("%s stream context is still open after the stream timeout", name)
+		}
+	}
 }
 
 func TestWithUnaryInterceptor(t *testing.T) {
