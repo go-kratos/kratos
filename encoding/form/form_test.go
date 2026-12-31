@@ -165,7 +165,7 @@ func TestProtoEncodeDecode(t *testing.T) {
 		Byte:    []byte("123"),
 		Map:     map[string]string{"kratos": "https://go-kratos.dev/", "kratos_start": "https://go-kratos.dev/en/docs/getting-started/start/"},
 
-		Timestamp: timestamppb.New(time.Date(1970, 1, 1, 0, 0, 20, 2, time.Local)),
+		Timestamp: timestamppb.New(time.Date(1970, 1, 1, 0, 0, 20, 2, time.UTC)),
 		Duration:  &durationpb.Duration{Seconds: 120, Nanos: 22},
 		Field:     &fieldmaskpb.FieldMask{Paths: []string{"1", "2"}},
 		Double:    &wrapperspb.DoubleValue{Value: 12.33},
@@ -292,5 +292,21 @@ func TestWithUnsupportedType(t *testing.T) {
 	query, _ := EncodeValues(in)
 	if query.Encode() != "id=2233" {
 		t.Fatalf("got %s", query.Encode())
+	}
+}
+
+func TestEncodeUnknownEnum(t *testing.T) {
+	// proto3 enums are open, so a field may hold a number with no declared
+	// name. Encoding it should fall back to the number instead of panicking.
+	in := &complex.Complex{
+		Id:  2233,
+		Sex: complex.Sex(99),
+	}
+	query, err := EncodeValues(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := query.Get("sex"); got != "99" {
+		t.Fatalf("sex: got %q, want %q", got, "99")
 	}
 }

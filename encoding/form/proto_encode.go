@@ -129,6 +129,11 @@ func EncodeField(fieldDescriptor protoreflect.FieldDescriptor, value protoreflec
 			return nullStr, nil
 		}
 		desc := fieldDescriptor.Enum().Values().ByNumber(value.Enum())
+		if desc == nil {
+			// Unknown enum number (proto3 open enums allow it). Fall back to the
+			// numeric value like protojson does, instead of dereferencing nil.
+			return strconv.FormatInt(int64(value.Enum()), 10), nil
+		}
 		return string(desc.Name()), nil
 	case protoreflect.BytesKind:
 		return base64.URLEncoding.EncodeToString(value.Bytes()), nil
@@ -160,10 +165,11 @@ func encodeMessage(msgDescriptor protoreflect.MessageDescriptor, value protorefl
 		if !ok || m == nil {
 			return "", nil
 		}
+		paths := make([]string, len(m.Paths))
 		for i, v := range m.Paths {
-			m.Paths[i] = jsonCamelCase(v)
+			paths[i] = jsonCamelCase(v)
 		}
-		return strings.Join(m.Paths, ","), nil
+		return strings.Join(paths, ","), nil
 	default:
 		return "", fmt.Errorf("unsupported message type: %q", string(msgDescriptor.FullName()))
 	}
