@@ -36,7 +36,8 @@ func BenchmarkSelectParallel(b *testing.B) {
 		for pb.Next() {
 			_, done, err := s.Select(ctx)
 			if err != nil {
-				b.Fatal(err)
+				b.Errorf("Select failed: %v", err)
+				return
 			}
 			done(ctx, selector.DoneInfo{})
 		}
