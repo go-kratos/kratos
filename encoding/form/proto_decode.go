@@ -137,7 +137,8 @@ func populateRepeatedField(fd protoreflect.FieldDescriptor, list protoreflect.Li
 			return fmt.Errorf("parsing list %q: %w", fd.FullName().Name(), err)
 		}
 		if !v.IsValid() {
-			// null literal for a message element: skip it.
+			// Form-codec policy: skip "null" message elements in repeated fields
+			// rather than returning an error (protojson rejects null elements in lists).
 			continue
 		}
 		list.Append(v)
@@ -159,7 +160,8 @@ func populateMapField(fd protoreflect.FieldDescriptor, mp protoreflect.Map, fiel
 		return fmt.Errorf("parsing map value %q: %w", fd.FullName().Name(), err)
 	}
 	if !value.IsValid() {
-		// null literal for a message value: leave the entry unset.
+		// Form-codec policy: leave map entries with a "null" message value unset
+		// rather than returning an error (protojson rejects null values in maps).
 		return nil
 	}
 	mp.Set(key.MapKey(), value)
