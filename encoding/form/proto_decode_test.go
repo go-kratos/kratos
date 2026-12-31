@@ -372,4 +372,20 @@ func TestDecodeBytesRoundTrip(t *testing.T) {
 	if out.Bytes == nil || !reflect.DeepEqual(out.Bytes.Value, []byte{0xfb}) {
 		t.Errorf("got %v", out.Bytes)
 	}
+	// short values that only the unpadded encodings accept, on a plain bytes field
+	for _, in := range []string{"-w", "+w"} {
+		out := &complex.Complex{}
+		if err := DecodeValues(out, url.Values{"byte": {in}}); err != nil {
+			t.Fatalf("decode %q: %v", in, err)
+		}
+		if !reflect.DeepEqual(out.Byte, []byte{0xfb}) {
+			t.Errorf("decode %q: want [251], got %v", in, out.Byte)
+		}
+	}
+	// input no encoding accepts is still an error
+	for _, key := range []string{"byte", "bytes"} {
+		if err := DecodeValues(&complex.Complex{}, url.Values{key: {"!!"}}); err == nil {
+			t.Errorf("%s: want error for malformed base64", key)
+		}
+	}
 }
