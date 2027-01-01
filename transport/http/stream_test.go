@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -665,6 +666,10 @@ func TestServerStreamDetachesServerTimeout(t *testing.T) {
 func TestServerSentEventStreamSendHeaderFlushesImmediately(t *testing.T) {
 	const clientTimeout = 200 * time.Millisecond
 	releaseEvent := make(chan struct{})
+	release := sync.OnceFunc(func() {
+		close(releaseEvent)
+	})
+	defer release()
 
 	srv := NewServer()
 	srv.Route("/").GET("/events", func(ctx Context) error {
@@ -702,7 +707,7 @@ func TestServerSentEventStreamSendHeaderFlushesImmediately(t *testing.T) {
 	})
 
 	ts := httptest.NewServer(srv)
-	defer ts.Close()
+	t.Cleanup(ts.Close)
 
 	errRes, err := ts.Client().Get(ts.URL + "/events-err")
 	if err != nil {
@@ -747,7 +752,7 @@ func TestServerSentEventStreamSendHeaderFlushesImmediately(t *testing.T) {
 		t.Fatalf("expected post-start header to be ignored, got %v", got)
 	}
 
-	close(releaseEvent)
+	release()
 
 	var out binding.HelloRequest
 	if recvErr := sseStream.Recv(&out); recvErr != nil {
