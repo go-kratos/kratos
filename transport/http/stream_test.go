@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -774,6 +775,10 @@ func TestServerStreamCancelsOnServerShutdown(t *testing.T) {
 	wsCanceled := make(chan error, 1)
 	unaryEntered := make(chan struct{})
 	releaseUnary := make(chan struct{})
+	unblockUnary := sync.OnceFunc(func() {
+		close(releaseUnary)
+	})
+	defer unblockUnary()
 	unaryCtxErr := make(chan error, 1)
 
 	srv := NewServer(
@@ -916,7 +921,7 @@ func TestServerStreamCancelsOnServerShutdown(t *testing.T) {
 	case <-time.After(drainWait):
 	}
 
-	close(releaseUnary)
+	unblockUnary()
 
 	select {
 	case gotUnaryCtxErr := <-unaryCtxErr:

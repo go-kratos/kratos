@@ -136,11 +136,10 @@ func NewWebSocketServerStream(ctx Context, opts ...ServerStreamOption) (ServerSt
 	return s, nil
 }
 
-// SetContext stores the streaming handler context. The per-request server timeout
-// is detached so a long-lived stream is not torn down by s.timeout, while context
-// values injected by middleware, underlying connection cancellation (such as client
-// disconnect on SSE), and server graceful shutdown (via http.Server.RegisterOnShutdown)
-// are preserved.
+// SetContext stores the streaming handler context, detaching s.timeout while
+// preserving middleware values, underlying connection cancellation, and graceful
+// shutdown cancellation (via the embedded http.Server.RegisterOnShutdown, which
+// only fires when shutdown runs on this Server rather than an outer http.Server).
 func (s *serverStream) SetContext(ctx context.Context) {
 	s.stopWatches()
 	base := detachStreamContext(ctx)

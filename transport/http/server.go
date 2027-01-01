@@ -264,6 +264,8 @@ func (s *Server) HandleHeader(key, val string, h http.HandlerFunc) {
 }
 
 // ServeHTTP should write reply headers and data to the ResponseWriter and then return.
+// Mounting Server only as an http.Handler under an external http.Server will not
+// invoke its embedded RegisterOnShutdown hook for active streams.
 func (s *Server) ServeHTTP(res http.ResponseWriter, req *http.Request) {
 	s.Handler.ServeHTTP(res, req)
 }
